@@ -6,16 +6,8 @@
 Live options OI terminal built with Textual.
 Supports switching between NIFTY index and individual equities.
 
-Keybindings (global):
-    q — Quit
-    s — Toggle quick links sidebar
-    t — Switch active stock/index
-    i — Change fetch interval
-
-Keybindings (Terminal screen):
-    r — Force refresh
-    f — Filter expiry date
 """
+
 import urllib.request
 import json
 import uuid
@@ -42,7 +34,7 @@ from widgets.oi_table import OITable
 from widgets.header import MarketHeader
 
 from widgets.sidebar import LinkSidebar
-from widgets.switcher import TerminalSwitcherModal  # We will update this modal next
+from widgets.switcher import TerminalSwitcherModal
 from widgets.interval_modal import IntervalModal, INTERVALS
 from widgets.update_modal import UpdateModal
 
@@ -50,7 +42,24 @@ import urllib.request
 import json
 import threading
 
-CURRENT_VERSION = "v1.7.1"
+import re
+from rich.markup import escape
+
+from textual.binding import Binding
+from textual.containers import Container, Horizontal
+
+CURRENT_VERSION = "v1.7.2"
+def _parse_version(tag):
+    """'v1.7.2' -> (1, 7, 2). Returns None if the tag isn't a plain numeric version."""
+    if not tag:
+        return None
+    m = re.match(r"^\s*v?(\d+(?:\.\d+)*)", str(tag))
+    if not m:
+        return None
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:   # 1.7 == 1.7.0
+        parts.pop()
+    return tuple(parts)
 
 def check_for_updates(app_instance):
     """
@@ -67,30 +76,46 @@ def check_for_updates(app_instance):
             data = json.loads(response.read().decode())
             
         latest_version = data.get("tag_name")
-        
-        # Compare current version to the latest GitHub tag
-        if latest_version and latest_version != CURRENT_VERSION:
-            
+        latest = _parse_version(latest_version)
+        current = _parse_version(CURRENT_VERSION)
+
+        # Only prompt when the release is strictly NEWER (no downgrade prompts,
+        # and an unparseable tag is ignored instead of triggering a prompt)
+        if latest and current and latest > current:
+
+            # "body" can be null on GitHub, so `or` is needed (a .get default won't cover it)
+            github_notes = (data.get("body") or "").strip() or "Minor bug fixes and performance improvements."
+            if len(github_notes) > 1500:
+                github_notes = github_notes[:1500].rstrip() + "…"
+
             # Find the actual .exe download link in the assets array
             download_url = None
+            sha256 = None
+            expected_size = None
             for asset in data.get("assets", []):
                 if asset.get("name", "").endswith(".exe"):
                     download_url = asset.get("browser_download_url")
+                    digest = asset.get("digest") or ""
+                    sha256 = digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else None
+                    expected_size = asset.get("size")
                     break
-            
+
+            # Escape the GitHub text so characters like [ ] in checklists or links
+            # are not parsed as Rich markup. Only our own tags stay live.
             release_notes = (
-                "A new version of BitGreek Terminal is available!\n\n"
-                "Update: Added dynamic fetching list for 185 F&O stocks."
-                "        Stable UI frame while data refreshing."
+                f"A new version ({escape(str(latest_version))}) of BitGreek Terminal is available!\n\n"
+                f"{escape(github_notes)}\n\n"
+                "Click [b cyan]Install Update[/b cyan] to download the new setup file."
             )
-            
-            # If we found an executable, alert the main Textual app
+
             if download_url:
                 app_instance.call_from_thread(
-                    app_instance.show_update_modal, 
-                    latest_version, 
-                    download_url, 
-                    release_notes
+                    app_instance.show_update_modal,
+                    latest_version,
+                    download_url,
+                    release_notes,
+                    sha256,
+                    expected_size,
                 )
                 
     except Exception:
@@ -114,6 +139,26 @@ SUPPORTED_SYMBOLS = {
 
 
 # ------------- SCREEN DEFINITION --------------------
+class KeyHint(Static):
+    """A clickable footer item: highlighted key + label that runs an app action."""
+
+    DEFAULT_CSS = """
+    KeyHint {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        color: $footer-description-foreground;
+    }
+    KeyHint:hover { background: #21262d; }
+    """
+
+    def __init__(self, key: str, label: str, action: str, **kwargs):
+        super().__init__(f"[b $footer-key-foreground]{key}[/] {label}", **kwargs)
+        self._target_action = action
+
+    async def on_click(self) -> None:
+        await self.app.run_action(self._target_action)
+
 
 class OptionsDisplayScreen(Screen):
     """
@@ -121,8 +166,8 @@ class OptionsDisplayScreen(Screen):
     symbol is currently active in the core application.
     """
     BINDINGS = [
-        ("r", "force_refresh", "Force Refresh"),
-        ("f", "change_expiry", "Filter Expiry"),
+        ("r", "force_refresh", "Refresh"),
+        ("f", "change_expiry", "Expiry"),
     ]
 
     def compose(self) -> ComposeResult:
@@ -130,7 +175,16 @@ class OptionsDisplayScreen(Screen):
         yield MarketHeader(symbol=self.app.current_symbol, id="market_header")
         yield Container(OITable(), id="main_container")
         yield Static(id="download_progress")
-        yield Footer()
+        with Horizontal(id="bottom_bar"):
+            with Horizontal(id="keys_left"):
+                yield KeyHint("r", "Refresh", "force_refresh")
+                yield KeyHint("f", "Expiry", "change_expiry")
+                yield KeyHint("t", "Switch Symbol", "switch_terminal")
+                yield KeyHint("i", "Interval", "change_interval")
+                yield KeyHint("p", "Straddle", "toggle_straddle")
+            with Horizontal(id="keys_right"):
+                yield KeyHint("s", "Links", "toggle_sidebar")
+                yield KeyHint("q", "Quit", "quit")
 
     
 
@@ -200,15 +254,23 @@ class TradingTerminal(App):
         display: none; 
     }
 
-    Footer { height: 2; }
+    #bottom_bar {
+        dock: bottom;
+        height: 2;
+        background: $footer-background;
+    }
+
+    #keys_left  { width: 1fr; height: 1; }
+    #keys_right { width: auto; height: 1; }
+
     """
 
     BINDINGS = [
-        ("q", "quit",             "Quit"),
-        ("s", "toggle_sidebar",   "Links"),
-        ("t", "switch_terminal",  "Switch Symbol"),
-        ("i", "change_interval",  "Interval"),
-        ("p", "toggle_straddle",  "Straddle"),
+        Binding("q", "quit",           "Quit",          show=False),
+        Binding("s", "toggle_sidebar", "Links",         show=False),
+        ("t", "switch_terminal",       "Switch Symbol"),
+        ("i", "change_interval",       "Interval"),
+        ("p", "toggle_straddle",       "Straddle"),
     ]
 
     def __init__(self):
@@ -216,8 +278,11 @@ class TradingTerminal(App):
         self.fetcher          = NSEDataFetcher()
         self.store            = OptionsDataStore()
         
-        # NEW: Initialize the dynamic holidays set
-        self.dynamic_holidays = set() 
+        # Dynamic holidays / F&O symbols are loaded by the worker thread (see
+        # _load_reference_data) and retried each poll cycle until they succeed.
+        self.dynamic_holidays = set()
+        self._holidays_loaded = False
+        self._symbols_loaded  = False
         
         self.last_raw_data    = None
         self.target_expiry    = None
@@ -228,21 +293,19 @@ class TradingTerminal(App):
         self.poll_interval    = DEFAULT_INTERVAL
         self.show_straddle    = False
 
+
+    @property
+    def main_screen(self):
+        """The options screen, regardless of which modal is currently on top."""
+        return self.get_screen("options_display")
+    
     def on_mount(self) -> None:
         self.title = "bitGreek Terminal"
         self.install_screen(OptionsDisplayScreen(), name="options_display")
         self.push_screen("options_display")
         
-        # NEW: Fetch the holidays and symbols dynamically right as the app starts
-        self.dynamic_holidays = self.fetcher.fetch_trading_holidays()
-        dynamic_symbols = self.fetcher.fetch_fo_symbols()
-        
-        # Update the global dictionary in-place so the switcher modal sees them
-        for sym in dynamic_symbols:
-            if sym not in SUPPORTED_SYMBOLS:
-                # We map the ticker to itself since the API doesn't provide the full company name
-                SUPPORTED_SYMBOLS[sym] = sym 
-        
+        # Holidays and F&O symbols are fetched by the background worker, never here:
+        # network calls on the UI thread would freeze startup on a slow connection.
         threading.Thread(target=check_for_updates, args=(self,), daemon=True).start()
         self.update_data_loop()
 
@@ -259,14 +322,13 @@ class TradingTerminal(App):
         hhmm = now.hour * 100 + now.minute
         return 915 <= hhmm < 1530
 
-    def show_update_modal(self, version: str, download_url: str, release_notes: str):
-        """Called by the background updater thread to display the modal."""
-        self.push_screen(UpdateModal(version, download_url, release_notes))
+    def show_update_modal(self, version: str, download_url: str, release_notes: str, sha256: str | None = None, expected_size: int | None = None):
+        self.push_screen(UpdateModal(version, download_url, release_notes, sha256, expected_size))
 
     def rebuild_columns(self):
         """Dynamically clears and reconstructs the data table columns with specific keys."""
         try:
-            table = self.screen.query_one("#spurt_table")
+            table = self.main_screen.query_one("#spurt_table")
             table.clear(columns=True)
             self._rendered_cells.clear()
             
@@ -344,7 +406,7 @@ class TradingTerminal(App):
         
         # Dynamically change the structural target symbol in our active widgets
         try:
-            header = self.screen.query_one("#market_header", MarketHeader)
+            header = self.main_screen.query_one("#market_header", MarketHeader)
             header.symbol = selected_symbol
         except Exception:
             pass
@@ -363,7 +425,7 @@ class TradingTerminal(App):
         self._refresh_event.set()
 
 
-    # Delete these two methods completely:
+    # Expiry feature
     def action_change_expiry(self):
         expiries = getattr(self.store, 'available_expiries', [])
         if not expiries:
@@ -385,7 +447,52 @@ class TradingTerminal(App):
             self._refresh_event.set()
 
 
+    # -------------- DATA HAND-OFF (UI THREAD) ---------------------------
+
+    def _apply_snapshot(self, raw_data: dict, symbol: str, requested_expiry):
+        """
+        Runs on the UI thread (via call_from_thread). Because store clears
+        (symbol/expiry switches) also happen on the UI thread, doing the
+        staleness check and the store update here makes them atomic.
+
+        A result is dropped if the symbol or expiry changed while it was
+        being fetched; otherwise old-expiry rows would be stored under the
+        new expiry.
+        """
+        if symbol != self.current_symbol or requested_expiry != self.target_expiry:
+            return
+
+        self.last_raw_data = raw_data
+        records = raw_data.get("records") or {}
+        # Label rows with the expiry the data was actually fetched for.
+        self.store.update_snapshot(raw_data, records.get("selectedExpiry") or requested_expiry)
+        self.refresh_ui(self.is_market_open())
+
+    def _apply_reference_data(self, holidays, symbols):
+        """Runs on the UI thread. Applies holidays / F&O symbols fetched by the worker."""
+        if holidays is not None:
+            self.dynamic_holidays = holidays
+            self._holidays_loaded = True
+
+        if symbols is not None:
+            # Mutated here (UI thread) so the switcher never iterates it mid-change.
+            for sym in symbols:
+                if sym not in SUPPORTED_SYMBOLS:
+                    # The API doesn't provide full company names, so map ticker to itself
+                    SUPPORTED_SYMBOLS[sym] = sym
+            self._symbols_loaded = True
+
+        self._refresh_header(self.is_market_open())
+
     # -------------- DYNAMIC BACKGROUND POLLING WORKER ---------------------------
+
+    def _load_reference_data(self):
+        """Worker thread only. Retries whichever of holidays / symbols is still missing."""
+        holidays = None if self._holidays_loaded else self.fetcher.fetch_trading_holidays()
+        symbols  = None if self._symbols_loaded  else self.fetcher.fetch_fo_symbols()
+        if holidays is not None or symbols is not None:
+            self.call_from_thread(self._apply_reference_data, holidays, symbols)
+
 
     @work(thread=True)
     def update_data_loop(self):
@@ -394,9 +501,15 @@ class TradingTerminal(App):
         Uses self.current_symbol dynamically to pull whichever target stock is active.
         """
         while True:
-            market_open   = self.is_market_open()
-            active_ticker = self.current_symbol
-            now_str       = datetime.now(IST).strftime("%H:%M:%S")
+            # Clear BEFORE reading state. A symbol/expiry/refresh request arriving
+            # during the fetch below then leaves the event set, so the wait at the
+            # bottom returns immediately instead of swallowing the request.
+            self._refresh_event.clear()
+
+            market_open      = self.is_market_open()
+            active_ticker    = self.current_symbol
+            requested_expiry = self.target_expiry
+            now_str          = datetime.now(IST).strftime("%H:%M:%S")
 
             self.call_from_thread(self._refresh_header, market_open)
 
@@ -408,7 +521,7 @@ class TradingTerminal(App):
             )
 
             # CRITICAL PASS: Pass the active dynamic ticker straight to your scraper object
-            raw_data = self.fetcher.get_option_chain(active_ticker, self.target_expiry)
+            raw_data = self.fetcher.get_option_chain(active_ticker, requested_expiry)
 
             # --- MOCK DATA CHANGE FOR AFTER-HOURS UI TESTING ---
             """
@@ -462,12 +575,10 @@ class TradingTerminal(App):
             # --- END MOCK DATA CHANGE --- ---
             """
 
-            # Ensure the user didn't change tickers mid-fetch cycle
-            if raw_data and self.current_symbol == active_ticker:
-                self.last_raw_data = raw_data
-                self.store.update_snapshot(raw_data, self.target_expiry)
-                self.call_from_thread(self.refresh_ui, market_open)
-            elif not raw_data:
+            if raw_data:
+                # Staleness check + store update happen on the UI thread.
+                self.call_from_thread(self._apply_snapshot, raw_data, active_ticker, requested_expiry)
+            elif self.current_symbol == active_ticker and self.target_expiry == requested_expiry:
                 self.call_from_thread(
                     self.notify,
                     f"Fetch failed for {active_ticker} at {now_str}. Retrying...",
@@ -475,8 +586,11 @@ class TradingTerminal(App):
                     timeout=6,
                 )
 
-            # Wait for interval duration, or break sleep loop instantly on key commands
-            self._refresh_event.clear()
+            # Holidays / F&O symbols: load (or retry) after the first data is on screen.
+            if not (self._holidays_loaded and self._symbols_loaded):
+                self._load_reference_data()
+
+            # Wait for interval duration, or wake instantly on key commands
             self._refresh_event.wait(timeout=self.poll_interval)
 
     # ----------------- UI REFRESH ------------------------
@@ -487,14 +601,14 @@ class TradingTerminal(App):
 
     def _refresh_header(self, market_open: bool):
         try:
-            header = self.screen.query_one("#market_header", MarketHeader)
+            header = self.main_screen.query_one("#market_header", MarketHeader)
             header.refresh_stats(self.store, market_open)
         except Exception:
             pass
 
     def _refresh_table(self):
         try:
-            table = self.screen.query_one("#spurt_table")
+            table = self.main_screen.query_one("#spurt_table")
         except Exception:
             return
 
@@ -522,9 +636,18 @@ class TradingTerminal(App):
             p_oi = p_hist[-1].get("oi", 0) if p_hist else 0
             max_diff = max(max_diff, abs(p_oi - c_oi))
 
+        # Histogram
         MAX_BAR_WIDTH = 12
-        current_display_keys = set()
-        existing_row_keys = {row_key.value for row_key in table.rows.keys()}
+        desired_order = [str(s) for s in display]
+        current_order = [row_key.value for row_key in table.rows.keys()]
+
+        # If strikes were added, removed, or reordered, clear rows so they insert in sorted order
+        if current_order != desired_order:
+            table.clear()  # Keeps columns intact, clears only rows
+            self._rendered_cells.clear()
+            existing_row_keys = set()
+        else:
+            existing_row_keys = set(current_order)
 
         def cell_signature(value):
             if isinstance(value, Text):
@@ -537,7 +660,7 @@ class TradingTerminal(App):
 
         for strike in display:
             strike_key = str(strike)
-            current_display_keys.add(strike_key)
+            
 
             ce_hist = self.store.get_history(strike, "CE")
             pe_hist = self.store.get_history(strike, "PE")
@@ -616,15 +739,6 @@ class TradingTerminal(App):
                         )
                         self._rendered_cells[cache_key] = signature
 
-        for row_key in existing_row_keys:
-            if row_key not in current_display_keys:
-                table.remove_row(row_key)
-                stale_cache_keys = [
-                    key for key in self._rendered_cells if key[0] == row_key
-                ]
-                for key in stale_cache_keys:
-                    del self._rendered_cells[key]
-
     @staticmethod
     def _style_trend(text: str) -> Text:
         if "Long Buildup" in text or "Short Covering" in text:
@@ -642,8 +756,6 @@ class TradingTerminal(App):
         elif doi < 0:
             return Text(f"{doi:,}", style="red")
         return Text("0", style="white")
-
-
     
 # Launch the terminal
 app = TradingTerminal()
