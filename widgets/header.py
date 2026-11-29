@@ -33,9 +33,18 @@ class MarketHeader(Static):
         self._timestamp    = "--:--:--"
         self._market_open  = False
 
+        self._change       = 0.0
+        self._pchange      = 0.0
+
     def refresh_stats(self, store, market_open: bool) -> None:
         """Called by app.py after every fetch."""
         self._underlying  = store.current_underlying
+        self._timestamp   = store.current_timestamp
+        self._market_open = market_open
+
+        self._underlying  = store.current_underlying
+        self._change      = store.underlying_change
+        self._pchange     = store.underlying_pchange
         self._timestamp   = store.current_timestamp
         self._market_open = market_open
 
@@ -70,6 +79,12 @@ class MarketHeader(Static):
         # Symbol + spot
         t.append(f" {self.symbol}: ", style="bold white")
         t.append(f"₹{self._underlying:,.2f}", style="bold cyan")
+        if self._change > 0:
+            t.append(f" (+{self._change:,.2f} ↑ +{self._pchange:.2f}%)", style="bold green")
+        elif self._change < 0:
+            t.append(f" ({self._change:,.2f} ↓ {self._pchange:.2f}%)", style="bold red")
+        elif self._underlying > 0:
+            t.append(" (0.00 ~ 0.00%)", style="#8b949e")
 
         t.append("  │  ", style="#30363d")
 
