@@ -92,6 +92,10 @@ class OptionsDataStore:
         self.available_expiries: List[str] = []
         self.current_expiry: str = ""
         self._current_expiry_norm: str = ""
+
+        self._prev_close: float = 0.0
+        self._underlying_change: float = 0.0
+        self._underlying_pchange: float = 0.0
     
     def clear_store(self):
         """Wipes the data store completely when switching between different stock symbols."""
@@ -101,6 +105,10 @@ class OptionsDataStore:
         self.available_expiries = []
         self.current_expiry = ""
         self._current_expiry_norm = ""
+
+        self._prev_close: float = 0.0
+        self._underlying_change: float = 0.0
+        self._underlying_pchange: float = 0.0
 
     def update_snapshot(self, raw_data: Dict[str, Any], target_expiry: Optional[str] = None):
         if not raw_data:
@@ -112,6 +120,14 @@ class OptionsDataStore:
 
             self._timestamp        = records.get('timestamp', '')
             self._underlying_price = safe_float(records.get('underlyingValue', 0.0))
+
+            self._prev_close = safe_float(records.get('previousClose', 0.0))
+            if self._underlying_price > 0 and self._prev_close > 0:
+                self._underlying_change = self._underlying_price - self._prev_close
+                self._underlying_pchange = (self._underlying_change / self._prev_close) * 100.0
+            else:
+                self._underlying_change = 0.0
+                self._underlying_pchange = 0.0
 
             raw_expiries = records.get('expiryDates', [])
             seen_norms   = set()
@@ -230,3 +246,11 @@ class OptionsDataStore:
 
     def get_all_strikes(self) -> List[float]:
         return sorted(self._data.get(self._current_expiry_norm, {}).keys())
+
+    @property
+    def underlying_change(self) -> float:
+        return self._underlying_change
+
+    @property
+    def underlying_pchange(self) -> float:
+        return self._underlying_pchange
